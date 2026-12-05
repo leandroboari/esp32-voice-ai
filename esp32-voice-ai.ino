@@ -1,0 +1,206 @@
+// ESP32 Voice AI — conversa por voz em tempo real com o Gemini Live API.
+//
+// Microfone INMP441 (I2S0) -> Gemini Live (WebSocket) -> MAX98357A (I2S1)
+//
+// Requer o core ESP32 para Arduino 3.x (Espressif). Sem bibliotecas externas.
+
+#include <WiFi.h>
+#include <mbedtls/base64.h>
+
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#error "Crie o secrets.h a partir do secrets.h.example"
+#endif
+
+#include "config.h"
+#include "audio.h"
+#include "ws_client.h"
+
+static WsClient ws;
+static bool sessionReady = false;
+static uint32_t lastConnectAttempt = 0;
+
+static const size_t MIC_CHUNK_BYTES = MIC_SAMPLE_RATE * 2 * MIC_CHUNK_MS / 1000;
+
+// ---------------------------------------------------------------------------
+// Mensagens do Gemini
+// ---------------------------------------------------------------------------
+
+// Imprime o valor de "text" que vem logo depois de `key`, se existir.
+static void printTranscription(const char *msg, const char *key, const char *label) {
+  const char *p = strstr(msg, key);
+  if (!p) return;
+  p = strstr(p, "\"text\"");
+  if (!p) return;
+  p = strchr(p + 6, '"');
+  if (!p) return;
+  p++;
+  const char *end = p;
+  while (*end && !(*end == '"' && end[-1] != '\\')) end++;
+  Serial.printf("[%s] %.*s\n", label, (int)(end - p), p);
+}
+
+// Decodifica cada campo "data" (áudio PCM em base64) e manda para o alto-falante.
+static bool playAudioParts(char *msg) {
+  static uint8_t pcm[3072];
+  bool found = false;
+  char *p = msg;
+
+  while ((p = strstr(p, "\"data\"")) != nullptr) {
+    p += 6;
+    while (*p == ' ' || *p == ':') p++;
+    if (*p != '"') continue;
+    char *start = ++p;
+    char *end = strchr(start, '"');
+    if (!end) break;
+    p = end + 1;
+    found = true;
+
+    // Decodifica em blocos de 4096 caracteres (múltiplo de 4).
+    for (char *s = start; s < end;) {
+      size_t n = min((size_t)(end - s), (size_t)4096);
+      size_t outLen = 0;
+      if (mbedtls_base64_decode(pcm, sizeof(pcm), &outLen, (const unsigned char *)s, n) != 0) {
+        Serial.println("[gemini] base64 inválido");
+        break;
+      }
+      audioPlay(pcm, outLen & ~1u);
+      s += n;
+    }
+  }
+  return found;
+}
+
+static void onMessage(char *msg, size_t len) {
+  if (strstr(msg, "\"setupComplete\"")) {
+    sessionReady = true;
+    audioFlushMic();
+    Serial.println("[gemini] sessão pronta, pode falar!");
+    return;
+  }
+  if (strstr(msg, "\"interrupted\"")) {
+    audioStopPlayback();
+    Serial.println("[gemini] interrompido");
+  }
+
+  printTranscription(msg, "\"inputTranscription\"", "você");
+  printTranscription(msg, "\"outputTranscription\"", "gemini");
+
+  bool hadAudio = playAudioParts(msg);
+
+  if (strstr(msg, "\"turnComplete\"")) {
+    Serial.println("[gemini] fim da resposta");
+  } else if (strstr(msg, "\"goAway\"")) {
+    Serial.println("[gemini] o servidor vai encerrar a sessão em breve");
+  } else if (strstr(msg, "\"error\"")) {
+    Serial.printf("[gemini] erro: %.*s\n", (int)min(len, (size_t)500), msg);
+  } else if (!hadAudio && !strstr(msg, "Transcription\"") && !strstr(msg, "\"usageMetadata\"")) {
+    Serial.printf("[gemini] %.*s\n", (int)min(len, (size_t)200), msg);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sessão
+// ---------------------------------------------------------------------------
+static bool sendSetup() {
+  static const char setup[] =
+    "{\"setup\":{"
+      "\"model\":\"models/" GEMINI_MODEL "\","
+      "\"generationConfig\":{"
+        "\"responseModalities\":[\"AUDIO\"],"
+        "\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"" GEMINI_VOICE "\"}}}"
+      "},"
+      "\"systemInstruction\":{\"parts\":[{\"text\":\"" GEMINI_SYSTEM_PROMPT "\"}]},"
+      "\"inputAudioTranscription\":{},"
+      "\"outputAudioTranscription\":{}"
+    "}}";
+  return ws.sendText(setup, strlen(setup));
+}
+
+static void connectGemini() {
+  Serial.printf("[gemini] conectando (%s)... heap livre: %u\n", GEMINI_MODEL, ESP.getFreeHeap());
+  sessionReady = false;
+  if (!ws.connect(GEMINI_HOST, 443, GEMINI_PATH "?key=" GEMINI_API_KEY)) return;
+  if (!sendSetup()) {
+    Serial.println("[gemini] falha ao enviar o setup");
+    ws.close();
+    return;
+  }
+  Serial.println("[gemini] conectado, aguardando setupComplete");
+}
+
+static void sendMicChunk(const uint8_t *pcm, size_t bytes) {
+  static const char head[] = "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"";
+  static const char tail[] = "\"}}}";
+  static char json[sizeof(head) + (MIC_SAMPLE_RATE * 2 * MIC_CHUNK_MS / 1000) * 4 / 3 + 8 + sizeof(tail)];
+
+  size_t pos = sizeof(head) - 1;
+  memcpy(json, head, pos);
+  size_t b64Len = 0;
+  mbedtls_base64_encode((unsigned char *)json + pos, sizeof(json) - pos, &b64Len, pcm, bytes);
+  pos += b64Len;
+  memcpy(json + pos, tail, sizeof(tail) - 1);
+  pos += sizeof(tail) - 1;
+
+  ws.sendText(json, pos);
+}
+
+// ---------------------------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  Serial.println("\n=== ESP32 Voice AI ===");
+
+  if (!audioBegin()) {
+    Serial.println("Falha no áudio. Verifique as ligações.");
+    while (true) delay(1000);
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);  // menor latência
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.printf("[wifi] conectando a %s", WIFI_SSID);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print('.');
+  }
+  Serial.printf("\n[wifi] conectado, IP %s\n", WiFi.localIP().toString().c_str());
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    sessionReady = false;
+    delay(500);
+    return;
+  }
+
+  if (!ws.connected()) {
+    sessionReady = false;
+    if (millis() - lastConnectAttempt > 5000 || lastConnectAttempt == 0) {
+      lastConnectAttempt = millis();
+      connectGemini();
+    }
+    delay(10);
+    return;
+  }
+
+  ws.poll();
+  if (!sessionReady) return;
+
+#if ECHO_MUTE
+  if (audioIsPlaying()) {
+    audioFlushMic();
+    delay(5);
+    return;
+  }
+#endif
+
+  static uint8_t chunk[MIC_SAMPLE_RATE * 2 * MIC_CHUNK_MS / 1000];
+  static size_t filled = 0;
+  filled += audioReadMic(chunk + filled, MIC_CHUNK_BYTES - filled, pdMS_TO_TICKS(5));
+  if (filled == MIC_CHUNK_BYTES) {
+    sendMicChunk(chunk, filled);
+    filled = 0;
+  }
+}
