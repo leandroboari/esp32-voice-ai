@@ -83,7 +83,11 @@ O alto-falante é ligado aos terminais de saída (+ / −) do MAX98357A.
 
 - `GEMINI_MODEL`: modelo do Live API. Padrão: `gemini-3.1-flash-live-preview`.
 - `GEMINI_VOICE` e `GEMINI_SYSTEM_PROMPT`: voz e comportamento do assistente.
-- `SPK_VOLUME`: volume de 0 a 100.
+- `SPK_VOLUME`: volume em %. Acima de 100 passa por um limitador suave.
+- `GEMINI_SILENCE_MS` e `GEMINI_END_SENSITIVITY`: quanto silêncio o Gemini espera
+  para considerar que você terminou de falar (menor = resposta mais rápida).
+- `ROBOT_VOICE` e `ROBOT_*`: efeito de voz de robô (modulação em anel, eco
+  metálico e bitcrusher). `ROBOT_VOICE 0` volta à voz original.
 - `MIC_SHIFT`: ganho do microfone (menor = mais alto).
 - `MIC_SLOT`: se o microfone parecer mudo, troque para `I2S_STD_SLOT_RIGHT`.
 
@@ -93,3 +97,7 @@ O alto-falante é ligado aos terminais de saída (+ / −) do MAX98357A.
 - **Servidor fecha a conexão logo após o setup**: o modelo não suporta Live API ou
   algum campo do setup. A mensagem de fechamento aparece no Monitor Serial.
 - **Áudio picotado**: sinal de Wi-Fi fraco, ou fonte USB fraca para o amplificador.
+- **ESP32 reinicia em respostas longas ou som baixo**: queda de tensão. No boot, o
+  Monitor Serial mostra o motivo do último reinício. Use uma fonte de 5 V (2 A ou mais)
+  separada para o MAX98357A, com GND em comum, e um capacitor de 470–1000 µF entre
+  VIN e GND perto do amplificador.

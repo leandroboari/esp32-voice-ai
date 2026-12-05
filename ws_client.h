@@ -3,6 +3,11 @@
 #include <Arduino.h>
 #include <WiFiClientSecure.h>
 
+// 1 = mostra no Monitor Serial cada frame recebido (diagnóstico).
+#ifndef WS_DEBUG
+#define WS_DEBUG 0
+#endif
+
 // Cliente WebSocket mínimo sobre TLS, sem bibliotecas externas.
 // Mensagens recebidas são entregues inteiras (fragmentos já reunidos).
 class WsClient {
@@ -18,6 +23,9 @@ public:
 
   // Processa os dados recebidos. Chame no loop().
   void poll();
+
+  // Bytes prontos para leitura no socket TLS (diagnóstico).
+  int available();
 
   void onMessage(MessageHandler handler) { handler_ = handler; }
 

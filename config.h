@@ -16,6 +16,13 @@
   "Você é um assistente de voz rodando em um ESP32. " \
   "Responda sempre em português do Brasil, de forma curta e natural."
 
+// Detecção do fim da fala (feita pelo Gemini).
+// Silêncio, em ms, para considerar que você terminou de falar.
+// Menor = resposta mais rápida, mas pode cortar você em pausas no meio da frase.
+#define GEMINI_SILENCE_MS 400
+// END_SENSITIVITY_HIGH encerra a sua vez mais cedo; END_SENSITIVITY_LOW espera mais.
+#define GEMINI_END_SENSITIVITY "END_SENSITIVITY_HIGH"
+
 #define GEMINI_HOST "generativelanguage.googleapis.com"
 #define GEMINI_PATH "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
@@ -33,7 +40,7 @@
 #define MIC_SHIFT        14
 
 // Duração de cada pacote de áudio enviado ao Gemini (ms).
-#define MIC_CHUNK_MS     100
+#define MIC_CHUNK_MS     50
 
 // ---------------------------------------------------------------------------
 // Amplificador MAX98357A — I2S1
@@ -43,11 +50,23 @@
 #define SPK_PIN_LRC      14
 #define SPK_PIN_DIN      22
 #define SPK_SAMPLE_RATE  24000          // saída do Gemini Live
-// Volume de 0 a 100.
-#define SPK_VOLUME       60
+// Volume em %. Acima de 100 aumenta o som com um limitador suave
+// (até ~250; mais que isso só distorce).
+#define SPK_VOLUME       200
 
 // Buffer de reprodução (bytes de PCM 16 bits mono a 24 kHz; 48000 = 1 s).
 #define SPK_BUFFER_BYTES 32000
+
+// ---------------------------------------------------------------------------
+// Voz de robô (efeito aplicado no ESP32 antes de tocar)
+// ---------------------------------------------------------------------------
+#define ROBOT_VOICE          1    // 0 = voz original
+#define ROBOT_RING_HZ        40   // frequência da modulação em anel (30–80 Hz)
+#define ROBOT_RING_MIX       100  // % de modulação (0–100)
+#define ROBOT_COMB_MS        5    // atraso do eco metálico (3–15 ms)
+#define ROBOT_COMB_FEEDBACK  70   // % de realimentação do eco (0–85)
+#define ROBOT_CRUSH_BITS     8    // resolução do bitcrusher (0 = desligado; 6–10)
+#define ROBOT_CRUSH_HOLD     2    // repete cada amostra N vezes (1–4; maior = mais "digital")
 
 // ---------------------------------------------------------------------------
 // Eco

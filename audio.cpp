@@ -96,6 +96,46 @@ static bool spkInit() {
   return i2s_channel_enable(spkChan) == ESP_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Efeito de voz de robô
+// ---------------------------------------------------------------------------
+#if ROBOT_VOICE
+static float ringPhase = 0;
+static const size_t COMB_LEN = SPK_SAMPLE_RATE * ROBOT_COMB_MS / 1000;
+static float combBuf[COMB_LEN];
+static size_t combPos = 0;
+
+static float crushHold = 0;
+static int crushCount = 0;
+
+static float robotize(float x) {
+  // Modulação em anel: multiplica a voz por uma senoide de baixa frequência.
+  float ring = x * sinf(ringPhase);
+  ringPhase += 2.0f * PI * ROBOT_RING_HZ / SPK_SAMPLE_RATE;
+  if (ringPhase > 2.0f * PI) ringPhase -= 2.0f * PI;
+  // 1,41 compensa a perda de volume da modulação.
+  float y = x * (100 - ROBOT_RING_MIX) / 100.0f + ring * 1.41f * ROBOT_RING_MIX / 100.0f;
+
+  // Filtro pente com realimentação: eco curtíssimo que soa metálico.
+  float delayed = combBuf[combPos];
+  float out = y + delayed * ROBOT_COMB_FEEDBACK / 100.0f;
+  combBuf[combPos] = out;
+  combPos = (combPos + 1) % COMB_LEN;
+  out *= (100 - ROBOT_COMB_FEEDBACK / 2) / 100.0f;
+
+#if ROBOT_CRUSH_BITS > 0
+  // Bitcrusher: segura a amostra por N ciclos e reduz a resolução.
+  if (crushCount == 0) {
+    const float step = 65536.0f / (1 << ROBOT_CRUSH_BITS);
+    crushHold = roundf(out / step) * step;
+  }
+  crushCount = (crushCount + 1) % ROBOT_CRUSH_HOLD;
+  out = crushHold;
+#endif
+  return out;
+}
+#endif
+
 static void spkTask(void *) {
   static int16_t mono[256];
   static int16_t stereo[512];
@@ -103,6 +143,9 @@ static void spkTask(void *) {
   for (;;) {
     if (stopRequested) {
       xStreamBufferReset(spkBuf);
+#if ROBOT_VOICE
+      memset(combBuf, 0, sizeof(combBuf));
+#endif
       stopRequested = false;
     }
 
@@ -113,7 +156,14 @@ static void spkTask(void *) {
     // O MAX98357A sem o pino SD ligado toca a média de L e R,
     // então o mesmo sinal vai nos dois canais.
     for (size_t i = 0; i < n; i++) {
-      int16_t s = (int32_t)mono[i] * SPK_VOLUME / 100;
+#if ROBOT_VOICE
+      float v = robotize(mono[i]);
+#else
+      float v = mono[i];
+#endif
+      // Volume acima de 100% passa por um limitador suave (tanh) em vez de estourar.
+      v = 32767.0f * tanhf(v * (SPK_VOLUME / 100.0f) / 32767.0f);
+      int16_t s = (int16_t)v;
       stereo[2 * i] = s;
       stereo[2 * i + 1] = s;
     }

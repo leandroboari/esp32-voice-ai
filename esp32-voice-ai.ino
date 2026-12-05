@@ -17,9 +17,18 @@
 #include "audio.h"
 #include "ws_client.h"
 
+#define STR_(x) #x
+#define STR(x) STR_(x)
+
 static WsClient ws;
 static bool sessionReady = false;
+// true do primeiro áudio da resposta até o turnComplete.
+static bool modelSpeaking = false;
 static uint32_t lastConnectAttempt = 0;
+static uint32_t setupSentAt = 0;
+
+// Tempo máximo esperando o setupComplete antes de reconectar.
+static const uint32_t SETUP_TIMEOUT_MS = 15000;
 
 static const size_t MIC_CHUNK_BYTES = MIC_SAMPLE_RATE * 2 * MIC_CHUNK_MS / 1000;
 
@@ -80,6 +89,7 @@ static void onMessage(char *msg, size_t len) {
     return;
   }
   if (strstr(msg, "\"interrupted\"")) {
+    modelSpeaking = false;
     audioStopPlayback();
     Serial.println("[gemini] interrompido");
   }
@@ -88,8 +98,10 @@ static void onMessage(char *msg, size_t len) {
   printTranscription(msg, "\"outputTranscription\"", "gemini");
 
   bool hadAudio = playAudioParts(msg);
+  if (hadAudio) modelSpeaking = true;
 
   if (strstr(msg, "\"turnComplete\"")) {
+    modelSpeaking = false;
     Serial.println("[gemini] fim da resposta");
   } else if (strstr(msg, "\"goAway\"")) {
     Serial.println("[gemini] o servidor vai encerrar a sessão em breve");
@@ -112,21 +124,29 @@ static bool sendSetup() {
         "\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"" GEMINI_VOICE "\"}}}"
       "},"
       "\"systemInstruction\":{\"parts\":[{\"text\":\"" GEMINI_SYSTEM_PROMPT "\"}]},"
+      "\"realtimeInputConfig\":{\"automaticActivityDetection\":{"
+        "\"endOfSpeechSensitivity\":\"" GEMINI_END_SENSITIVITY "\","
+        "\"silenceDurationMs\":" STR(GEMINI_SILENCE_MS)
+      "}},"
       "\"inputAudioTranscription\":{},"
       "\"outputAudioTranscription\":{}"
     "}}";
-  return ws.sendText(setup, strlen(setup));
+  size_t len = strlen(setup);
+  Serial.printf("[gemini] enviando setup (%u bytes)\n", (unsigned)len);
+  return ws.sendText(setup, len);
 }
 
 static void connectGemini() {
   Serial.printf("[gemini] conectando (%s)... heap livre: %u\n", GEMINI_MODEL, ESP.getFreeHeap());
   sessionReady = false;
+  modelSpeaking = false;
   if (!ws.connect(GEMINI_HOST, 443, GEMINI_PATH "?key=" GEMINI_API_KEY)) return;
   if (!sendSetup()) {
     Serial.println("[gemini] falha ao enviar o setup");
     ws.close();
     return;
   }
+  setupSentAt = millis();
   Serial.println("[gemini] conectado, aguardando setupComplete");
 }
 
@@ -146,16 +166,36 @@ static void sendMicChunk(const uint8_t *pcm, size_t bytes) {
   ws.sendText(json, pos);
 }
 
+// Mostra por que o ESP32 reiniciou (ajuda a separar falta de energia de travamento).
+static void printResetReason() {
+  const char *reason;
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  reason = "ligado na energia"; break;
+    case ESP_RST_EXT:      reason = "botão de reset"; break;
+    case ESP_RST_SW:       reason = "reinício por software"; break;
+    case ESP_RST_PANIC:    reason = "TRAVAMENTO do firmware (panic)"; break;
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      reason = "TRAVAMENTO do firmware (watchdog)"; break;
+    case ESP_RST_BROWNOUT: reason = "QUEDA DE TENSÃO (brownout)"; break;
+    default:               reason = "outro"; break;
+  }
+  Serial.printf("[boot] motivo do último reinício: %s\n", reason);
+}
+
 // ---------------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println("\n=== ESP32 Voice AI ===");
+  printResetReason();
 
   if (!audioBegin()) {
     Serial.println("Falha no áudio. Verifique as ligações.");
     while (true) delay(1000);
   }
+
+  ws.onMessage(onMessage);
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);  // menor latência
@@ -186,10 +226,18 @@ void loop() {
   }
 
   ws.poll();
-  if (!sessionReady) return;
+  if (!sessionReady) {
+    if (ws.connected() && millis() - setupSentAt > SETUP_TIMEOUT_MS) {
+      Serial.printf("[gemini] sem setupComplete após %u s (available=%d, heap=%u). Reconectando.\n",
+                    (unsigned)(SETUP_TIMEOUT_MS / 1000), ws.available(), ESP.getFreeHeap());
+      ws.close();
+      lastConnectAttempt = millis();
+    }
+    return;
+  }
 
 #if ECHO_MUTE
-  if (audioIsPlaying()) {
+  if (modelSpeaking || audioIsPlaying()) {
     audioFlushMic();
     delay(5);
     return;

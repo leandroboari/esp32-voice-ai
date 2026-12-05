@@ -8,7 +8,7 @@ static const size_t WS_MAX_MESSAGE = 512 * 1024;
 bool WsClient::connect(const char *host, uint16_t port, const char *path) {
   close();
   client_.setInsecure();  // sem verificação de certificado (suficiente para testes)
-  client_.setTimeout(10);
+  client_.setTimeout(10000);  // ms
   if (!client_.connect(host, port)) {
     Serial.println("[ws] falha na conexão TLS");
     return false;
@@ -135,6 +135,9 @@ void WsClient::poll() {
     if (!readExact(hdr, 2, 5000)) break;
 
     bool fin = hdr[0] & 0x80;
+#if WS_DEBUG
+    Serial.printf("[ws] frame op=%u fin=%u len7=%u\n", hdr[0] & 0x0F, fin ? 1 : 0, hdr[1] & 0x7F);
+#endif
     uint8_t opcode = hdr[0] & 0x0F;
     bool masked = hdr[1] & 0x80;
     uint64_t len = hdr[1] & 0x7F;
@@ -198,6 +201,9 @@ void WsClient::poll() {
 
     if (fin) {
       msg_[msgLen_] = 0;
+#if WS_DEBUG
+      Serial.printf("[ws] mensagem %u bytes: %.120s\n", (unsigned)msgLen_, msg_);
+#endif
       if (handler_) handler_(msg_, msgLen_);
       resetMessage();
     }
@@ -208,4 +214,8 @@ void WsClient::poll() {
     open_ = false;
     resetMessage();
   }
+}
+
+int WsClient::available() {
+  return client_.available();
 }
