@@ -6,6 +6,8 @@
 
 #include <WiFi.h>
 #include <mbedtls/base64.h>
+#include <soc/soc.h>
+#include <soc/rtc_cntl_reg.h>
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -50,38 +52,43 @@ static void printTranscription(const char *msg, const char *key, const char *lab
   Serial.printf("[%s] %.*s\n", label, (int)(end - p), p);
 }
 
-// Decodifica cada campo "data" (áudio PCM em base64) e manda para o alto-falante.
-static bool playAudioParts(char *msg) {
-  static uint8_t pcm[3072];
-  bool found = false;
-  char *p = msg;
+// As mensagens do Gemini chegam em pedaços (ver WsClient). O áudio — campos
+// "data" em base64 — é decodificado e tocado conforme chega; o resto do JSON,
+// que é pequeno, fica em `msgText` (com "data":"") para ser analisado no fim.
+static char msgText[4096];
+static size_t msgTextLen = 0;
+static char recent[16];       // últimos caracteres fora do áudio, para achar "data"
+static size_t recentLen = 0;
+static bool inAudioData = false;
+static bool msgHadAudio = false;
+static char b64[1024];        // múltiplo de 4
+static size_t b64Len = 0;
 
-  while ((p = strstr(p, "\"data\"")) != nullptr) {
-    p += 6;
-    while (*p == ' ' || *p == ':') p++;
-    if (*p != '"') continue;
-    char *start = ++p;
-    char *end = strchr(start, '"');
-    if (!end) break;
-    p = end + 1;
-    found = true;
-
-    // Decodifica em blocos de 4096 caracteres (múltiplo de 4).
-    for (char *s = start; s < end;) {
-      size_t n = min((size_t)(end - s), (size_t)4096);
-      size_t outLen = 0;
-      if (mbedtls_base64_decode(pcm, sizeof(pcm), &outLen, (const unsigned char *)s, n) != 0) {
-        Serial.println("[gemini] base64 inválido");
-        break;
-      }
-      audioPlay(pcm, outLen & ~1u);
-      s += n;
-    }
+static void decodeAndPlay() {
+  static uint8_t pcm[sizeof(b64) / 4 * 3];
+  if (b64Len == 0) return;
+  size_t outLen = 0;
+  if (mbedtls_base64_decode(pcm, sizeof(pcm), &outLen, (const unsigned char *)b64, b64Len) == 0) {
+    modelSpeaking = true;
+    audioPlay(pcm, outLen & ~1u);
+  } else {
+    Serial.println("[gemini] base64 inválido");
   }
-  return found;
+  b64Len = 0;
 }
 
-static void onMessage(char *msg, size_t len) {
+// true se `recent` termina em "data": seguido da aspa recém-lida.
+static bool atDataValue() {
+  int i = (int)recentLen - 2;
+  bool colon = false;
+  while (i >= 0 && (recent[i] == ':' || recent[i] == ' ' || recent[i] == '\n' || recent[i] == '\r' || recent[i] == '\t')) {
+    if (recent[i] == ':') colon = true;
+    i--;
+  }
+  return colon && i >= 5 && memcmp(recent + i - 5, "\"data\"", 6) == 0;
+}
+
+static void onMessage(const char *msg, size_t len, bool hadAudio) {
   if (strstr(msg, "\"setupComplete\"")) {
     sessionReady = true;
     audioFlushMic();
@@ -97,9 +104,6 @@ static void onMessage(char *msg, size_t len) {
   printTranscription(msg, "\"inputTranscription\"", "você");
   printTranscription(msg, "\"outputTranscription\"", "gemini");
 
-  bool hadAudio = playAudioParts(msg);
-  if (hadAudio) modelSpeaking = true;
-
   if (strstr(msg, "\"turnComplete\"")) {
     modelSpeaking = false;
     Serial.println("[gemini] fim da resposta");
@@ -109,6 +113,41 @@ static void onMessage(char *msg, size_t len) {
     Serial.printf("[gemini] erro: %.*s\n", (int)min(len, (size_t)500), msg);
   } else if (!hadAudio && !strstr(msg, "Transcription\"") && !strstr(msg, "\"usageMetadata\"")) {
     Serial.printf("[gemini] %.*s\n", (int)min(len, (size_t)200), msg);
+  }
+}
+
+static void onFragment(const char *data, size_t len, bool first, bool last) {
+  if (first) {
+    msgTextLen = 0;
+    recentLen = 0;
+    inAudioData = false;
+    msgHadAudio = false;
+    b64Len = 0;
+  }
+  for (size_t i = 0; i < len; i++) {
+    char c = data[i];
+    if (inAudioData) {
+      if (c != '"') {
+        if (c != '\\') {  // ignora escapes como "\/"
+          b64[b64Len++] = c;
+          if (b64Len == sizeof(b64)) decodeAndPlay();
+        }
+        continue;
+      }
+      decodeAndPlay();  // fim do campo "data"
+      inAudioData = false;
+    }
+    if (msgTextLen < sizeof(msgText) - 1) msgText[msgTextLen++] = c;
+    if (recentLen == sizeof(recent)) memmove(recent, recent + 1, --recentLen);
+    recent[recentLen++] = c;
+    if (c == '"' && atDataValue()) {
+      inAudioData = true;
+      msgHadAudio = true;
+    }
+  }
+  if (last) {
+    msgText[msgTextLen] = 0;
+    onMessage(msgText, msgTextLen, msgHadAudio);
   }
 }
 
@@ -185,17 +224,23 @@ static void printResetReason() {
 
 // ---------------------------------------------------------------------------
 void setup() {
+#if DISABLE_BROWNOUT
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+#endif
   Serial.begin(115200);
   delay(500);
   Serial.println("\n=== ESP32 Voice AI ===");
   printResetReason();
+#if DISABLE_BROWNOUT
+  Serial.println("[boot] detector de brownout DESATIVADO");
+#endif
 
   if (!audioBegin()) {
     Serial.println("Falha no áudio. Verifique as ligações.");
     while (true) delay(1000);
   }
 
-  ws.onMessage(onMessage);
+  ws.onMessage(onFragment);
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);  // menor latência

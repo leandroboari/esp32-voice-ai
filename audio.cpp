@@ -97,6 +97,44 @@ static bool spkInit() {
 }
 
 // ---------------------------------------------------------------------------
+// Mudança de tom sem mudar a velocidade
+// ---------------------------------------------------------------------------
+// Linha de atraso com duas leituras que andam mais rápido (ou mais devagar)
+// que a escrita, defasadas meia janela e misturadas com crossfade sin².
+#if VOICE_PITCH != 100
+static const int PITCH_WIN = SPK_SAMPLE_RATE * VOICE_PITCH_WINDOW_MS / 1000;
+static int16_t pitchBuf[PITCH_WIN];
+static int pitchWrite = 0;
+static float pitchDelay = 0;
+
+static float pitchTap(float delay) {
+  float pos = pitchWrite - delay;
+  if (pos < 0) pos += PITCH_WIN;
+  int i0 = (int)pos;
+  float frac = pos - i0;
+  int i1 = i0 + 1 == PITCH_WIN ? 0 : i0 + 1;
+  return pitchBuf[i0] + (pitchBuf[i1] - pitchBuf[i0]) * frac;
+}
+
+static float pitchShift(float x) {
+  pitchBuf[pitchWrite] = (int16_t)x;
+
+  pitchDelay -= (VOICE_PITCH - 100) / 100.0f;
+  if (pitchDelay < 0) pitchDelay += PITCH_WIN;
+  if (pitchDelay >= PITCH_WIN) pitchDelay -= PITCH_WIN;
+  float d2 = pitchDelay + PITCH_WIN / 2;
+  if (d2 >= PITCH_WIN) d2 -= PITCH_WIN;
+
+  float g = sinf(PI * pitchDelay / PITCH_WIN);
+  g *= g;  // g + (1 - g) = 1: volume constante
+  float y = pitchTap(pitchDelay) * g + pitchTap(d2) * (1.0f - g);
+
+  if (++pitchWrite == PITCH_WIN) pitchWrite = 0;
+  return y;
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // Efeito de voz de robô
 // ---------------------------------------------------------------------------
 #if ROBOT_VOICE
@@ -146,6 +184,9 @@ static void spkTask(void *) {
 #if ROBOT_VOICE
       memset(combBuf, 0, sizeof(combBuf));
 #endif
+#if VOICE_PITCH != 100
+      memset(pitchBuf, 0, sizeof(pitchBuf));
+#endif
       stopRequested = false;
     }
 
@@ -156,10 +197,12 @@ static void spkTask(void *) {
     // O MAX98357A sem o pino SD ligado toca a média de L e R,
     // então o mesmo sinal vai nos dois canais.
     for (size_t i = 0; i < n; i++) {
-#if ROBOT_VOICE
-      float v = robotize(mono[i]);
-#else
       float v = mono[i];
+#if VOICE_PITCH != 100
+      v = pitchShift(v);
+#endif
+#if ROBOT_VOICE
+      v = robotize(v);
 #endif
       // Volume acima de 100% passa por um limitador suave (tanh) em vez de estourar.
       v = 32767.0f * tanhf(v * (SPK_VOLUME / 100.0f) / 32767.0f);

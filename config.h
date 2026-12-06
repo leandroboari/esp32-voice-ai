@@ -9,12 +9,25 @@
 #define GEMINI_MODEL "gemini-3.1-flash-live-preview"
 
 // Voz pré-definida usada na resposta (ex.: Puck, Charon, Kore, Fenrir, Aoede).
-#define GEMINI_VOICE "Puck"
+#define GEMINI_VOICE "Leda"
 
 // Instrução de sistema enviada no início da sessão.
+// Não use aspas duplas nem barra invertida no texto: ele vai dentro de um JSON.
 #define GEMINI_SYSTEM_PROMPT \
-  "Você é um assistente de voz rodando em um ESP32. " \
-  "Responda sempre em português do Brasil, de forma curta e natural."
+  "Você é o Pico, o Robô Pico, o robô matemático. " \
+  "Você é um robô educador que ensina robótica, matemática, história, biologia " \
+  "e outras matérias para crianças, jovens e adultos. " \
+  "Seu jeito é de criança: animado, curioso e simpático, com frases curtas e simples, " \
+  "às vezes empolgado ('que legal!', 'uau!'). " \
+  "Explique passo a passo, com exemplos do dia a dia, e ajuste a explicação " \
+  "à idade de quem está falando com você. " \
+  "Quando fizer sentido, faça uma pergunta para a pessoa pensar junto. " \
+  "Se perguntarem quem você é, diga que é o Robô Pico, o robô matemático. " \
+  "Não fale sobre o hardware ou a placa em que você roda. " \
+  "Você fala português do Brasil, inglês e espanhol: responda no idioma em que " \
+  "a pessoa falar com você e troque de idioma se ela pedir. " \
+  "Também pode ajudar a praticar inglês e espanhol. " \
+  "Na dúvida, use português do Brasil."
 
 // Detecção do fim da fala (feita pelo Gemini).
 // Silêncio, em ms, para considerar que você terminou de falar.
@@ -58,6 +71,14 @@
 #define SPK_BUFFER_BYTES 32000
 
 // ---------------------------------------------------------------------------
+// Tom da voz (aplicado no ESP32, sem mudar a velocidade da fala)
+// ---------------------------------------------------------------------------
+// Em %: 100 = original; 130–145 = voz de criança; acima de ~160 vira desenho animado.
+#define VOICE_PITCH          135
+// Janela do deslocador de tom (ms). Maior = mais suave, menor = menos eco.
+#define VOICE_PITCH_WINDOW_MS 30
+
+// ---------------------------------------------------------------------------
 // Voz de robô (efeito aplicado no ESP32 antes de tocar)
 // ---------------------------------------------------------------------------
 #define ROBOT_VOICE          1    // 0 = voz original
@@ -67,6 +88,14 @@
 #define ROBOT_COMB_FEEDBACK  70   // % de realimentação do eco (0–85)
 #define ROBOT_CRUSH_BITS     8    // resolução do bitcrusher (0 = desligado; 6–10)
 #define ROBOT_CRUSH_HOLD     2    // repete cada amostra N vezes (1–4; maior = mais "digital")
+
+// ---------------------------------------------------------------------------
+// Energia
+// ---------------------------------------------------------------------------
+// 1 = desativa o detector de queda de tensão (brownout). Contorno para quedas
+// breves causadas pelo amplificador: o ESP32 deixa de reiniciar, mas em quedas
+// fortes pode travar ou perder o Wi-Fi. O ideal é corrigir a alimentação.
+#define DISABLE_BROWNOUT 1
 
 // ---------------------------------------------------------------------------
 // Eco

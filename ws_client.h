@@ -9,10 +9,12 @@
 #endif
 
 // Cliente WebSocket mínimo sobre TLS, sem bibliotecas externas.
-// Mensagens recebidas são entregues inteiras (fragmentos já reunidos).
+// Mensagens recebidas são entregues em pedaços de até 1 KB, sem nunca guardar
+// a mensagem inteira na memória (evita fragmentar o heap do ESP32).
 class WsClient {
 public:
-  typedef void (*MessageHandler)(char *data, size_t len);
+  // `first` = primeiro pedaço de uma mensagem; `last` = último.
+  typedef void (*MessageHandler)(const char *data, size_t len, bool first, bool last);
 
   bool connect(const char *host, uint16_t port, const char *path);
   void close();
@@ -32,11 +34,9 @@ public:
 private:
   bool readExact(uint8_t *dst, size_t len, uint32_t timeoutMs);
   bool sendFrame(uint8_t opcode, const uint8_t *data, size_t len);
-  void resetMessage();
 
   WiFiClientSecure client_;
   MessageHandler handler_ = nullptr;
-  char *msg_ = nullptr;
-  size_t msgLen_ = 0;
+  uint8_t rx_[1024];
   bool open_ = false;
 };

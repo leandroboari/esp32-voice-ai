@@ -2,9 +2,6 @@
 
 #include <mbedtls/base64.h>
 
-// Tamanho máximo de uma mensagem recebida.
-static const size_t WS_MAX_MESSAGE = 512 * 1024;
-
 bool WsClient::connect(const char *host, uint16_t port, const char *path) {
   close();
   client_.setInsecure();  // sem verificação de certificado (suficiente para testes)
@@ -58,17 +55,10 @@ void WsClient::close() {
   if (open_ && client_.connected()) sendFrame(0x8, nullptr, 0);
   client_.stop();
   open_ = false;
-  resetMessage();
 }
 
 bool WsClient::connected() {
   return open_ && client_.connected();
-}
-
-void WsClient::resetMessage() {
-  free(msg_);
-  msg_ = nullptr;
-  msgLen_ = 0;
 }
 
 bool WsClient::readExact(uint8_t *dst, size_t len, uint32_t timeoutMs) {
@@ -170,49 +160,33 @@ void WsClient::poll() {
         }
         client_.stop();
         open_ = false;
-        resetMessage();
         return;
       }
       continue;
     }
 
-    // Texto (0x1), binário (0x2) ou continuação (0x0).
-    if (msgLen_ + len > WS_MAX_MESSAGE) {
-      Serial.printf("[ws] mensagem grande demais (%u bytes)\n", (unsigned)(msgLen_ + len));
-      close();
-      return;
-    }
-    char *buf = (char *)realloc(msg_, msgLen_ + len + 1);
-    if (!buf) {
-      Serial.printf("[ws] sem memória para %u bytes\n", (unsigned)(msgLen_ + len));
-      close();
-      return;
-    }
-    msg_ = buf;
-    if (!readExact((uint8_t *)msg_ + msgLen_, len, 10000)) {
-      Serial.println("[ws] tempo esgotado lendo mensagem");
-      close();
-      return;
-    }
-    if (masked) {
-      for (size_t i = 0; i < len; i++) msg_[msgLen_ + i] ^= mask[i & 3];
-    }
-    msgLen_ += len;
-
-    if (fin) {
-      msg_[msgLen_] = 0;
-#if WS_DEBUG
-      Serial.printf("[ws] mensagem %u bytes: %.120s\n", (unsigned)msgLen_, msg_);
-#endif
-      if (handler_) handler_(msg_, msgLen_);
-      resetMessage();
-    }
+    // Texto (0x1), binário (0x2) ou continuação (0x0): repassado em pedaços.
+    bool first = opcode != 0x0;
+    uint64_t off = 0;
+    do {
+      size_t n = (size_t)min<uint64_t>(len - off, sizeof(rx_));
+      if (n > 0 && !readExact(rx_, n, 10000)) {
+        Serial.println("[ws] tempo esgotado lendo mensagem");
+        close();
+        return;
+      }
+      if (masked) {
+        for (size_t i = 0; i < n; i++) rx_[i] ^= mask[(off + i) & 3];
+      }
+      off += n;
+      if (handler_) handler_((const char *)rx_, n, first, fin && off == len);
+      first = false;
+    } while (off < len);
   }
 
   if (open_ && !client_.connected()) {
     Serial.println("[ws] conexão perdida");
     open_ = false;
-    resetMessage();
   }
 }
 
